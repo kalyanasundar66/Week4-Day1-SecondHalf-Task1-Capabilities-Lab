@@ -179,10 +179,37 @@ def run_task(task):
 
     try:
 
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=task["prompt"]
-        )
+        # Retry temporary Gemini service/rate-limit errors.
+        # Wait 5, 10, and 20 seconds between attempts.
+        max_retries = 3
+        response = None
+
+        for attempt in range(max_retries + 1):
+            try:
+                response = client.models.generate_content(
+                    model=MODEL,
+                    contents=task["prompt"]
+                )
+                break
+
+            except Exception as error:
+                error_message = str(error)
+                temporary_error = any(
+                    code in error_message
+                    for code in ("429", "500", "502", "503", "504")
+                )
+
+                if temporary_error and attempt < max_retries:
+                    wait_seconds = 5 * (2 ** attempt)
+                    print(
+                        f"Temporary Gemini service error. "
+                        f"Retrying in {wait_seconds} seconds "
+                        f"(attempt {attempt + 1}/{max_retries})..."
+                    )
+                    time.sleep(wait_seconds)
+                    continue
+
+                raise
 
         end_time = time.perf_counter()
 
@@ -192,24 +219,24 @@ def run_task(task):
         # Calculate execution time
         elapsed_time = end_time - start_time
 
-        # Get actual token usage
+        # Read Gemini usage metadata. Keep both totals separately:
+        # Input + Output calculated locally, and the total reported by Gemini.
         usage = response.usage_metadata
 
         if usage is not None:
-
             input_tokens = usage.prompt_token_count or 0
-
             output_tokens = usage.candidates_token_count or 0
-
-            total_tokens = usage.total_token_count or (
-                input_tokens + output_tokens
+            calculated_total_tokens = input_tokens + output_tokens
+            gemini_reported_total_tokens = (
+                usage.total_token_count
+                if usage.total_token_count is not None
+                else 0
             )
-
         else:
-
             input_tokens = 0
             output_tokens = 0
-            total_tokens = 0
+            calculated_total_tokens = 0
+            gemini_reported_total_tokens = 0
 
         print("\nMODEL ANSWER")
         print("-" * 70)
@@ -218,9 +245,10 @@ def run_task(task):
         print("\nTOKEN USAGE")
         print("-" * 70)
 
-        print("Input Tokens :", input_tokens)
-        print("Output Tokens:", output_tokens)
-        print("Total Tokens :", total_tokens)
+        print("Input Tokens            :", input_tokens)
+        print("Output Tokens           :", output_tokens)
+        print("Calculated Total Tokens :", calculated_total_tokens)
+        print("Gemini Reported Total   :", gemini_reported_total_tokens)
 
         print(
             "Execution Time:",
@@ -248,12 +276,12 @@ def run_task(task):
 
         # Ask for improvement suggestion
         improvement = input(
-            "\nWhat would you improve in this answer? "
+            "\nWhat specific improvement would you suggest? "
+            "Enter one clear suggestion (or 'No improvement needed'): "
         ).strip()
 
         if not improvement:
-
-            improvement = "No improvement suggested."
+            improvement = "No improvement suggestion provided."
 
         # Store results
         result = {
@@ -270,7 +298,8 @@ def run_task(task):
 
             "output_tokens": output_tokens,
 
-            "total_tokens": total_tokens,
+            "calculated_total_tokens": calculated_total_tokens,
+            "gemini_reported_total_tokens": gemini_reported_total_tokens,
 
             "time": round(elapsed_time, 2),
 
@@ -303,7 +332,8 @@ def save_csv(results):
         "Rating",
         "Input Tokens",
         "Output Tokens",
-        "Total Tokens",
+        "Calculated Total Tokens",
+        "Gemini Reported Total Tokens",
         "Time (Seconds)",
         "Improvement"
 
@@ -339,7 +369,8 @@ def save_csv(results):
 
                 "Output Tokens": result["output_tokens"],
 
-                "Total Tokens": result["total_tokens"],
+                "Calculated Total Tokens": result["calculated_total_tokens"],
+                "Gemini Reported Total Tokens": result["gemini_reported_total_tokens"],
 
                 "Time (Seconds)": result["time"],
 
@@ -399,6 +430,13 @@ def save_markdown(results, best_reason, worst_reason):
 
         file.write("**Provider:** Google Gemini\n\n")
 
+        file.write(
+            "**Token note:** Calculated Total Tokens equals Input Tokens "
+            "plus Output Tokens. Gemini Reported Total Tokens is taken "
+            "directly from Gemini usage metadata. These totals may differ "
+            "if Gemini accounts for additional token categories.\n\n"
+        )
+
         file.write(f"**Model:** {MODEL}\n\n")
 
         file.write(
@@ -409,11 +447,11 @@ def save_markdown(results, best_reason, worst_reason):
         file.write("## Evaluation Summary\n\n")
 
         file.write(
-            "| Task | Rating | Input Tokens | Output Tokens | Total Tokens | Time (Seconds) |\n"
+            "| Task | Rating | Input Tokens | Output Tokens | Calculated Total | Gemini Reported Total | Time (Seconds) |\n"
         )
 
         file.write(
-            "|---|---:|---:|---:|---:|---:|\n"
+            "|---|---:|---:|---:|---:|---:|---:|\n"
         )
 
         for result in results:
@@ -424,7 +462,8 @@ def save_markdown(results, best_reason, worst_reason):
                 f"| {result['rating']}/5 "
                 f"| {result['input_tokens']} "
                 f"| {result['output_tokens']} "
-                f"| {result['total_tokens']} "
+                f"| {result['calculated_total_tokens']} "
+                f"| {result['gemini_reported_total_tokens']} "
                 f"| {result['time']} |\n"
 
             )
@@ -457,7 +496,7 @@ def save_markdown(results, best_reason, worst_reason):
             )
 
             file.write(
-                f"**Total Tokens:** {result['total_tokens']}\n\n"
+                f"**Total Tokens:** {result['calculated_total_tokens']}\n\n"
             )
 
             file.write(
@@ -539,15 +578,33 @@ def main():
 
         if result is None:
 
-            print("\nEvaluation stopped because an API call failed.")
+            print("\nEvaluation stopped because the API call failed "
+                  "after the retry attempts.")
 
-            print("No complete submission reports were generated.")
+            if results:
+                save_csv(results)
+                print(
+                    f"A partial CSV checkpoint containing {len(results)} "
+                    "completed tasks has been saved."
+                )
 
-            print("Please fix the API issue and run again.")
+            print(
+                "Wait a few minutes and run the program again. "
+                "The Markdown report is created only after all five tasks "
+                "are completed."
+            )
 
             return
 
         results.append(result)
+
+        # Save completed task results immediately as a checkpoint.
+        # This preserves earlier completed tasks if a later API call fails.
+        save_csv(results)
+        print(
+            f"Checkpoint saved: {len(results)} of {len(tasks)} "
+            "tasks completed."
+        )
 
     # Identify best and worst tasks
     best_task = max(
@@ -594,7 +651,8 @@ def main():
         print(
             f"{result['task']:<25} "
             f"Rating: {result['rating']}/5 "
-            f"Tokens: {result['total_tokens']} "
+            f"Input+Output: {result['calculated_total_tokens']} "
+            f"Gemini Total: {result['gemini_reported_total_tokens']} "
             f"Time: {result['time']} sec"
         )
 
